@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Model checker</title>
+<style>
+  :root { --bg:#f3f6f7; --card:#ffffff; --ink:#14282e; --muted:#5b6f75; --line:#d5dfe2; --accent:#0e6b78; --accent-ink:#ffffff; --bar:#cfe3e6; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#0f1a1d; --card:#17262a; --ink:#e8f1f3; --muted:#93a9af; --line:#294147; --accent:#4cc3d2; --accent-ink:#06191c; --bar:#23424a; }
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:17px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width:640px; margin:0 auto; padding:24px 16px 48px; }
+  h1 { font-size:1.6rem; margin:0 0 4px; }
+  p.sub { margin:0 0 20px; color:var(--muted); }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:16px; margin-bottom:16px; }
+  label { display:block; font-weight:600; margin-bottom:6px; }
+  input[type=text] { width:100%; padding:12px; font-size:1rem; border:1px solid var(--line); border-radius:8px; background:var(--bg); color:var(--ink); }
+  button, .btn { font:inherit; font-weight:600; padding:12px 18px; border-radius:8px; border:1px solid var(--accent); background:var(--accent); color:var(--accent-ink); cursor:pointer; }
+  button.alt, .btn.alt { background:transparent; color:var(--accent); }
+  button:disabled { opacity:.5; cursor:default; }
+  :focus-visible { outline:3px solid var(--accent); outline-offset:2px; }
+  .row { display:flex; gap:10px; flex-wrap:wrap; margin-top:12px; }
+  #stage { display:flex; justify-content:center; margin:12px 0; min-height:60px; }
+  #stage canvas, #stage img { max-width:100%; max-height:380px; border-radius:10px; }
+  .pred { margin:10px 0; }
+  .pred .top { display:flex; justify-content:space-between; gap:8px; }
+  .track { height:14px; background:var(--bar); border-radius:7px; overflow:hidden; margin-top:4px; }
+  .fill { height:100%; width:0; background:var(--accent); transition:width .15s; }
+  .pred.best .name { font-weight:700; }
+  #msg { color:var(--muted); min-height:1.5em; }
+  #msg.err { color:#c0392b; }
+  input[type=file] { display:none; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Model checker</h1>
+  <p class="sub">Show the camera something, or choose a photo, and see what the model thinks.</p>
+
+  <div class="card">
+    <label for="url">Model link</label>
+    <input id="url" type="text" placeholder="https://teachablemachine.withgoogle.com/models/xxxxxx/" inputmode="url" autocomplete="off">
+    <div class="row"><button id="load">Load model</button></div>
+    <p id="msg" role="status"></p>
+  </div>
+
+  <div class="card" id="play" hidden>
+    <div class="row" style="margin-top:0">
+      <button id="cam">Start camera</button>
+      <label class="btn alt" for="file" style="margin:0">Choose a photo</label>
+      <input id="file" type="file" accept="image/*">
+    </div>
+    <div id="stage"></div>
+    <div id="preds"></div>
+  </div>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@1.3.1/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@teachablemachine/image@0.8.5/dist/teachablemachine-image.min.js"></script>
+<script>
+  // Optional: paste your model link here so the page loads it automatically.
+  const DEFAULT_MODEL_URL = "https://teachablemachine.withgoogle.com/models/MWBYdVNBz/";
+
+  const $ = id => document.getElementById(id);
+  let model = null, webcam = null, running = false;
+
+  function say(text, isErr) { const m = $("msg"); m.textContent = text; m.className = isErr ? "err" : ""; }
+
+  try { $("url").value = DEFAULT_MODEL_URL || localStorage.getItem("modelUrl") || ""; } catch (e) { $("url").value = DEFAULT_MODEL_URL; }
+
+  async function loadModel() {
+    let url = $("url").value.trim();
+    if (!url) { say("Paste your model link first.", true); return; }
+    if (!url.endsWith("/")) url += "/";
+    say("Loading model…");
+    $("load").disabled = true;
+    try {
+      stopCamera();
+      model = await tmImage.load(url + "model.json", url + "metadata.json");
+      try { localStorage.setItem("modelUrl", url); } catch (e) {}
+      buildBars(model.getClassLabels());
+      $("play").hidden = false;
+      say("Model ready. Start the camera or choose a photo.");
+    } catch (e) {
+      model = null;
+      say("Couldn't load that model. Check the link and your internet connection.", true);
+    }
+    $("load").disabled = false;
+  }
+
+  function buildBars(labels) {
+    $("preds").innerHTML = labels.map((l, i) =>
+      '<div class="pred" id="p' + i + '"><div class="top"><span class="name"></span><span class="pct">0%</span></div>' +
+      '<div class="track"><div class="fill"></div></div></div>').join("");
+    labels.forEach((l, i) => document.querySelector("#p" + i + " .name").textContent = l);
+  }
+
+  function showPredictions(list) {
+    let best = 0;
+    list.forEach((p, i) => { if (p.probability > list[best].probability) best = i; });
+    list.forEach((p, i) => {
+      const row = $("p" + i);
+      const pct = Math.round(p.probability * 100);
+      row.querySelector(".pct").textContent = pct + "%";
+      row.querySelector(".fill").style.width = pct + "%";
+      row.classList.toggle("best", i === best);
+    });
+  }
+
+  async function loop() {
+    if (!running) return;
+    webcam.update();
+    showPredictions(await model.predict(webcam.canvas));
+    requestAnimationFrame(loop);
+  }
+
+  async function startCamera() {
+    if (!model) return;
+    $("cam").disabled = true;
+    try {
+      webcam = new tmImage.Webcam(380, 380, true);
+      await webcam.setup();
+      await webcam.play();
+      $("stage").innerHTML = "";
+      $("stage").appendChild(webcam.canvas);
+      running = true;
+      $("cam").textContent = "Stop camera";
+      requestAnimationFrame(loop);
+    } catch (e) {
+      say("Couldn't open the camera. Allow camera access and try again.", true);
+    }
+    $("cam").disabled = false;
+  }
+
+  function stopCamera() {
+    running = false;
+    if (webcam) { try { webcam.stop(); } catch (e) {} webcam = null; }
+    $("cam").textContent = "Start camera";
+  }
+
+  $("load").addEventListener("click", loadModel);
+  $("cam").addEventListener("click", () => running ? (stopCamera(), $("stage").innerHTML = "") : startCamera());
+  $("file").addEventListener("change", e => {
+    const f = e.target.files[0];
+    if (!f || !model) return;
+    stopCamera();
+    const img = new Image();
+    img.onload = async () => {
+      $("stage").innerHTML = "";
+      $("stage").appendChild(img);
+      showPredictions(await model.predict(img));
+    };
+    img.src = URL.createObjectURL(f);
+  });
+
+  if ($("url").value) loadModel();
+</script>
+</body>
+</html>
